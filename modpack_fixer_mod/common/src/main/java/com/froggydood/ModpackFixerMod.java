@@ -1,5 +1,6 @@
 package com.froggydood;
 
+import com.froggydood.commands.CommandServer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -10,5 +11,6 @@ public final class ModpackFixerMod {
 
     public static void init() {
         LOGGER.info("Initializing modpack fixer mod");
+        CommandServer.init();
     }
 }
