@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "id": "modpack_fixer",
+  "version": "${version}",
+  "name": "Modpack Fixer",
+  "description": "A mod used in combination with the modpack fixer project to help automating finding mod errors and incombatibilities",
+  "authors": [
+    "froggydood"
+  ],
+  "contact": {
+    "homepage": "https://fabricmc.net/",
+    "sources": "https://github.com/FabricMC/fabric-example-mod"
+  },
+  "license": "CC0-1.0",
+  "icon": "assets/modpack_fixer/icon.png",
+  "environment": "*",
+  "entrypoints": {
+    "main": [
+      "com.froggydood.fabric.ModpackFixerModFabric"
+    ],
+    "client": [
+      "com.froggydood.fabric.client.ModpackFixerModFabricClient"
+    ]
+  },
+  "mixins": [
+    "modpack_fixer.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.19.2",
+    "minecraft": "~1.21.1",
+    "java": ">=21",
+    "architectury": ">=13.0.8",
+    "fabric-api": "*"
+  },
+  "suggests": {
+    "another-mod": "*"
+  }
+}

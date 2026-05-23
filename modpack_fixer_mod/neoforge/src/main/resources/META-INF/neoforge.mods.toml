@@ -1,0 +1,38 @@
+modLoader = "javafml"
+loaderVersion = "[4,)"
+#issueTrackerURL = ""
+license = "Insert License Here"
+
+[[mods]]
+modId = "modpack_fixer"
+version = "${version}"
+displayName = "Modpack Fixer"
+authors = "froggydood"
+description = '''
+A mod used in combination with the modpack fixer project to help automating finding mod errors and incombatibilities
+'''
+#logoFile = ""
+
+[[dependencies.modpack_fixer]]
+modId = "neoforge"
+type = "required"
+versionRange = "[21.1,)"
+ordering = "NONE"
+side = "BOTH"
+
+[[dependencies.modpack_fixer]]
+modId = "minecraft"
+type = "required"
+versionRange = "[1.21.1,)"
+ordering = "NONE"
+side = "BOTH"
+
+[[dependencies.modpack_fixer]]
+modId = "architectury"
+type = "required"
+versionRange = "[13.0.8,)"
+ordering = "AFTER"
+side = "BOTH"
+
+[[mixins]]
+config = "modpack_fixer.mixins.json"

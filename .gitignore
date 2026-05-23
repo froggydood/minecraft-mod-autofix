@@ -1,0 +1,5 @@
+**/*/.gradle
+**/*/.idea
+**/*/build
+modpack_fixer_mod/fabric/run
+modpack_fixer_mod/neoforge/run
