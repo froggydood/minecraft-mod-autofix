@@ -1,12 +1,13 @@
 use std::{
     collections::HashMap,
-    fs,
+    fs::{self, File},
     io::ErrorKind,
     path::{Path, PathBuf},
     process::Command,
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use zip::ZipArchive;
 
 use crate::util::Memory;
 
@@ -34,10 +35,83 @@ struct Arguments {
 struct Library {
     name: Option<String>,
     downloads: Option<LibraryDownloads>,
-    rules: Option<Vec<serde_json::Value>>,
+    rules: Option<Vec<Rule>>,
 
     #[serde(default)]
     include_in_classpath: bool,
+}
+
+fn rule_matches(rule: &Rule, os_name: &str, os_arch: &str) -> bool {
+    if let Some(os) = &rule.os {
+        if let Some(name) = &os.name {
+            if name != os_name {
+                return false;
+            }
+        }
+        if let Some(arch) = &os.arch {
+            if arch != os_arch {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn do_rules_apply(rules: &Option<Vec<Rule>>) -> bool {
+    let Some(rules) = rules else {
+        return true;
+    };
+
+    let os_arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        _ => std::env::consts::ARCH,
+    };
+    let os_name = match (std::env::consts::OS, os_arch) {
+        ("macos", "arm64") => "osx-arm64",
+        ("macos", _) => "osx",
+        ("linux", "arm64") => "linux-arm64",
+        ("windows", "arm64") => "windows-arm64",
+        (_, _) => std::env::consts::OS,
+    };
+
+    let mut allowed = false;
+
+    for rule in rules {
+        if rule_matches(rule, os_name, os_arch) {
+            allowed = rule.action.is_allowed();
+        }
+    }
+
+    allowed
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+struct Rule {
+    action: RuleAction,
+    os: Option<OsRule>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+struct OsRule {
+    name: Option<String>,
+    arch: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+enum RuleAction {
+    #[serde(rename = "allow")]
+    Allow,
+    #[serde(rename = "disallow")]
+    Disallow,
+}
+
+impl RuleAction {
+    fn is_allowed(&self) -> bool {
+        match self {
+            Self::Allow => true,
+            Self::Disallow => false,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -80,24 +154,93 @@ fn merge_libraries(parent: Vec<Library>, child: Vec<Library>) -> Vec<Library> {
     map.into_values().collect()
 }
 
-fn collect_libraries(
-    minecraft_dir: &Path,
-    manifest: &VersionManifest,
-) -> (Vec<PathBuf>, Vec<PathBuf>) {
+fn collect_libraries(minecraft_dir: &Path, manifest: &VersionManifest) -> Vec<PathBuf> {
     let mut classpath = Vec::new();
     let mut modulepath = Vec::new();
 
-    // optional dedupe per bucket
-    let mut seen_cp = std::collections::HashSet::new();
-    let mut seen_mp = std::collections::HashSet::new();
+    // First pass: identify fat jars and libraries from their groups
+    let mut fatjar_groups = std::collections::HashSet::new();
+    for lib in &manifest.libraries {
+        let Some(name) = &lib.name else {
+            continue;
+        };
+        if !do_rules_apply(&lib.rules) {
+            continue;
+        }
+        // Fat jars contain :fatjar or :all classifier
+        if name.contains(":fatjar") || name.contains(":all") {
+            // Extract group (e.g., "net.neoforged.installertools" from the full name)
+            if let Some(group) = name.split(':').next() {
+                fatjar_groups.insert(group.to_string());
+            }
+        }
+    }
+
+    // Second pass: collect all jar paths, tracking which are in classpath
+    let mut classpath_jar_strings = std::collections::HashSet::new();
+    let mut lib_map: HashMap<String, &Library> = HashMap::new();
 
     for lib in &manifest.libraries {
+        let Some(name) = &lib.name else {
+            continue;
+        };
+        if !do_rules_apply(&lib.rules) {
+            continue;
+        }
+        let Some(key) = lib_key(name) else {
+            continue;
+        };
+
         let Some(downloads) = &lib.downloads else {
             continue;
         };
         let Some(artifact) = &downloads.artifact else {
             continue;
         };
+
+        let jar_path = if let Some(path) = &artifact.path {
+            minecraft_dir.join("libraries").join(path)
+        } else if let Some(url) = &artifact.url {
+            let file_name = url.split('/').last().unwrap_or("unknown.jar");
+            minecraft_dir
+                .join("libraries")
+                .join("_remote")
+                .join(file_name)
+        } else {
+            continue;
+        };
+
+        if !is_jar(&jar_path) {
+            continue;
+        }
+
+        // Track which jar files appear in classpath
+        if lib.include_in_classpath {
+            classpath_jar_strings.insert(jar_path.to_string_lossy().to_string());
+        }
+
+        // Deduplicate by coordinate, preferring classpath
+        lib_map
+            .entry(key)
+            .and_modify(|existing| {
+                if lib.include_in_classpath && !existing.include_in_classpath {
+                    *existing = lib;
+                }
+            })
+            .or_insert(lib);
+    }
+
+    // Third pass: collect libraries, filtering out problematic modulepath entries
+    for lib in lib_map.values() {
+        let Some(downloads) = &lib.downloads else {
+            continue;
+        };
+        let Some(artifact) = &downloads.artifact else {
+            continue;
+        };
+        if !do_rules_apply(&lib.rules) {
+            continue;
+        }
 
         let path = if let Some(path) = &artifact.path {
             minecraft_dir.join("libraries").join(path)
@@ -117,20 +260,33 @@ fn collect_libraries(
             continue;
         }
 
-        let is_cp = lib.include_in_classpath;
-
-        if is_cp {
-            if seen_cp.insert(path.clone()) {
-                classpath.push(path);
-            }
+        if lib.include_in_classpath {
+            classpath.push(path);
         } else {
-            if seen_mp.insert(path.clone()) {
-                modulepath.push(path);
+            // Skip if this jar file is also in classpath (bundled in fat jar)
+            let path_str = path.to_string_lossy().to_string();
+            if classpath_jar_strings.contains(&path_str) {
+                continue;
             }
+
+            // Also skip non-fatjar modules from groups that have fat jars
+            // (they're bundled in the fat jar and will conflict)
+            let Some(name) = &lib.name else {
+                modulepath.push(path);
+                continue;
+            };
+            let is_fatjar = name.contains(":fatjar") || name.contains(":all");
+            let group = name.split(':').next().unwrap_or("");
+            if !is_fatjar && fatjar_groups.contains(group) {
+                // Skip this non-fatjar library since a fatjar from this group exists
+                continue;
+            }
+
+            modulepath.push(path);
         }
     }
 
-    (classpath, modulepath)
+    classpath
 }
 
 fn ensure_download(url: &str, target: &Path) -> std::io::Result<()> {
@@ -245,6 +401,38 @@ fn load_version(
     Ok(manifest)
 }
 
+fn extract_natives(jar_path: &Path, natives_dir: &Path) -> std::io::Result<()> {
+    let file = File::open(jar_path)?;
+    let mut archive = ZipArchive::new(file)?;
+
+    for i in 0..archive.len() {
+        let mut file = archive.by_index(i)?;
+        let outpath = match file.enclosed_name() {
+            Some(path) => path.to_owned(),
+            None => continue,
+        };
+
+        let name = match outpath.file_name() {
+            Some(n) => n.to_string_lossy(),
+            None => continue,
+        };
+
+        // Only native runtime libs
+        if name.ends_with(".so") || name.ends_with(".dll") || name.ends_with(".dylib") {
+            let dest = natives_dir.join(name.as_ref());
+
+            let mut outfile = std::fs::File::create(dest)?;
+            std::io::copy(&mut file, &mut outfile)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn is_native_library(name: &str) -> bool {
+    name.contains("natives")
+}
+
 pub fn launch_minecraft(
     minecraft_dir: &PathBuf,
     instance_dir: &PathBuf,
@@ -296,12 +484,23 @@ pub fn launch_minecraft(
 
     let manifest: VersionManifest = load_version(minecraft_dir, &minecraft_version)?;
 
+    let natives_dir = instance_dir.join("natives");
+    std::fs::create_dir_all(&natives_dir)?;
+
+    fn native_suffix() -> &'static str {
+        match std::env::consts::OS {
+            "linux" => "natives-linux",
+            "windows" => "natives-windows",
+            "macos" => "natives-macos",
+            _ => "natives-linux",
+        }
+    }
+
     // ------------------------------------------------------------
     // BUILD CLASSPATH
     // ------------------------------------------------------------
 
-    let (mut classpath_entries, mut modulepath_entries) =
-        collect_libraries(minecraft_dir, &manifest);
+    let mut classpath_entries = collect_libraries(minecraft_dir, &manifest);
 
     let client_jar = minecraft_dir
         .join("versions")
@@ -311,11 +510,6 @@ pub fn launch_minecraft(
     classpath_entries.push(client_jar);
 
     let separator = if cfg!(windows) { ";" } else { ":" };
-    let modulepath = modulepath_entries
-        .iter()
-        .map(|p| p.to_string_lossy())
-        .collect::<Vec<_>>()
-        .join(separator);
 
     let classpath = classpath_entries
         .iter()
@@ -333,6 +527,7 @@ pub fn launch_minecraft(
             "-Djava.library.path={}",
             instance_dir.join("natives").display()
         ),
+        "--add-opens=java.base/java.lang.invoke=ALL-UNNAMED".to_string(),
         // "-cp".to_string(),
         // classpath,
     ];
@@ -340,8 +535,8 @@ pub fn launch_minecraft(
     if let Some(arguments) = &manifest.arguments {
         jvm_args.extend(extract_args(&arguments.jvm));
     }
-    jvm_args.push("-p".to_string());
-    jvm_args.push(modulepath);
+    // jvm_args.push("-p".to_string());
+    // jvm_args.push(modulepath);
 
     // ------------------------------------------------------------
     // GAME ARGS
@@ -376,6 +571,8 @@ pub fn launch_minecraft(
         ("${classpath_separator}", separator),
         ("${library_directory}", libraries_dir.to_str().unwrap()),
         ("${natives_directory}", natives_dir.to_str().unwrap()),
+        ("${resolution_width}", "1920"),
+        ("${resolution_height}", "1080"),
     ];
 
     for arg in &mut game_args {
